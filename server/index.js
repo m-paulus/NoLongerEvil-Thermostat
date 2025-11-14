@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const mqttClient = require('./lib/mqttClient'); // Replaced convex
+const SERVER_STATUS_TOPIC = mqttClient.SERVER_STATUS_TOPIC;
 
 const PROXY_PORT = Number(process.env.PROXY_PORT || 443);
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8081);
@@ -132,7 +133,7 @@ function publishHADiscovery(serial) {
     payload_on: "on",
     payload_off: "off",
     
-    availability_topic: topics.availability,
+    availability_topic: SERVER_STATUS_TOPIC,
     payload_available: "online",
     payload_not_available: "offline",
     
@@ -141,7 +142,6 @@ function publishHADiscovery(serial) {
 
   try {
     mqttClient.publish(discoveryTopic, JSON.stringify(discoveryPayload), { retain: true });
-    mqttClient.publish(topics.availability, "online", { retain: true });
     global.discoveredDevices.add(serial);
     console.log(`[MQTT] Published HA Discovery for ${serial}`);
   } catch (err) {
