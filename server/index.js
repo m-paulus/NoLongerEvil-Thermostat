@@ -5,7 +5,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const convex = require('./lib/convexIntegration');
+const mqttClient = require('./lib/mqttClient'); // Replaced convex
 
 const PROXY_PORT = Number(process.env.PROXY_PORT || 443);
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8081);
@@ -19,6 +19,7 @@ const API_ORIGIN = (process.env.API_ORIGIN || DEFAULT_API_ORIGIN).replace(/\/+$/
 global.nestDeviceState = {};
 global.activeUsers = {};
 global.pendingSubscribes = {};
+global.discoveredDevices = new Set();
 
 function extractSerialFromAuthHeader(header) {
   if (!header || typeof header !== 'string') return null;
@@ -63,6 +64,123 @@ function generateEntryKey() {
   }
   return key;
 }
+
+
+function getDeviceTopics(serial) {
+  const baseTopic = `nest/${serial}`;
+  return {
+    // (Server -> HA)
+    mode_state: `${baseTopic}/mode_state`,
+    temp_state: `${baseTopic}/temperature_state`,
+    temp_low_state: `${baseTopic}/target_temperature_low_state`,
+    temp_high_state: `${baseTopic}/target_temperature_high_state`,
+    current_temp_state: `${baseTopic}/current_temperature_state`,
+    fan_mode_state: `${baseTopic}/fan_mode_state`,
+    away_mode_state: `${baseTopic}/away_mode_state`,
+    availability: `${baseTopic}/availability`,
+    
+    // (HA -> Server)
+    mode_set: `${baseTopic}/mode_set`,
+    temp_set: `${baseTopic}/temperature_set`,
+    temp_low_set: `${baseTopic}/target_temperature_low_set`,
+    temp_high_set: `${baseTopic}/target_temperature_high_set`,
+    fan_mode_set: `${baseTopic}/fan_mode_set`,
+    away_mode_set: `${baseTopic}/away_mode_set`,
+  };
+}
+
+
+function publishHADiscovery(serial) {
+  if (!serial || global.discoveredDevices.has(serial)) {
+    return; // Already discovered
+  }
+
+  const topics = getDeviceTopics(serial);
+  const discoveryTopic = `homeassistant/climate/nest_${serial}/config`;
+
+  const discoveryPayload = {
+    name: `Nest ${serial.slice(-6)}`,
+    unique_id: `nest_${serial}`,
+    device: {
+      identifiers: [`nest_${serial}`],
+      name: `Nest Thermostat ${serial}`,
+      manufacturer: "NoLongerEvil (Nest)",
+      model: "Thermostat"
+    },
+    
+    mode_state_topic: topics.mode_state,
+    mode_command_topic: topics.mode_set,
+    modes: ["off", "heat", "cool", "heat_cool"],
+    
+    temperature_state_topic: topics.temp_state,
+    temperature_command_topic: topics.temp_set,
+    
+    target_temp_low_state_topic: topics.temp_low_state,
+    target_temp_low_command_topic: topics.temp_low_set,
+    
+    target_temp_high_state_topic: topics.temp_high_state,
+    target_temp_high_command_topic: topics.temp_high_set,
+    
+    current_temperature_topic: topics.current_temp_state,
+    
+    fan_mode_state_topic: topics.fan_mode_state,
+    fan_mode_command_topic: topics.fan_mode_set,
+    fan_modes: ["on", "auto"],
+    
+    away_mode_state_topic: topics.away_mode_state,
+    away_mode_command_topic: topics.away_mode_set,
+    payload_on: "on",
+    payload_off: "off",
+    
+    availability_topic: topics.availability,
+    payload_available: "online",
+    payload_not_available: "offline",
+    
+    temperature_unit: "C"
+  };
+
+  try {
+    mqttClient.publish(discoveryTopic, JSON.stringify(discoveryPayload), { retain: true });
+    mqttClient.publish(topics.availability, "online", { retain: true });
+    global.discoveredDevices.add(serial);
+    console.log(`[MQTT] Published HA Discovery for ${serial}`);
+  } catch (err) {
+    console.error(`[MQTT] Failed to publish HA Discovery for ${serial}:`, err.message);
+  }
+}
+
+
+function publishMqttState(serial, deviceValue) {
+  if (!serial || !deviceValue) return;
+
+  const topics = getDeviceTopics(serial);
+
+  const publish = (topic, value) => {
+    if (value !== undefined && value !== null) {
+      mqttClient.publish(topic, String(value), { retain: true });
+    }
+  };
+
+  try {
+    // Nest2MQTT
+    publish(topics.mode_state, deviceValue.hvac_mode);
+    publish(topics.temp_state, deviceValue.target_temperature);
+    publish(topics.temp_low_state, deviceValue.target_temperature_low);
+    publish(topics.temp_high_state, deviceValue.target_temperature_high);
+    publish(topics.current_temp_state, deviceValue.current_temperature);
+    publish(topics.fan_mode_state, deviceValue.fan_mode);
+    
+    // Nest uses 2/0 for auto_away?
+    if (deviceValue.auto_away !== undefined) {
+      publish(topics.away_mode_state, deviceValue.auto_away === 2 ? "on" : "off");
+    }
+
+  } catch (err) {
+    console.error(`[MQTT] Failed to publish state for ${serial}:`, err.message);
+  }
+}
+
+
 
 function notifyStateChange(serial, changedObjectKey, updatedObject) {
   if (!global.pendingSubscribes[serial] || global.pendingSubscribes[serial].length === 0) {
@@ -126,6 +244,8 @@ async function handleTransportSubscribe(req, res, bodyBuffer) {
   }
 
   if (serial) {
+    publishHADiscovery(serial); // first contact
+
     const weaveDeviceId = req.headers['x-nl-weave-device-id'];
     if (weaveDeviceId) {
       const deviceObjectKey = `device.${serial}`;
@@ -143,15 +263,7 @@ async function handleTransportSubscribe(req, res, bodyBuffer) {
           value: mergedValue
         };
 
-        convex.upsertState({
-          serial: serial,
-          object_key: deviceObjectKey,
-          object_revision: newRevision,
-          object_timestamp: timestamp,
-          value: mergedValue
-        }).catch(err => {
-          console.error(`[TRANSPORT] Convex upsert failed for weave_device_id:`, err.message);
-        });
+        publishMqttState(serial, mergedValue);
       }
     }
   }
@@ -170,18 +282,6 @@ async function handleTransportSubscribe(req, res, bodyBuffer) {
     }
 
     let stored = global.nestDeviceState[serial]?.[objectKey];
-
-    if (!stored) {
-      try {
-        const convexState = await convex.getState({ serial, object_key: objectKey });
-        if (convexState && convexState.value) {
-          stored = convexState;
-          global.nestDeviceState[serial][objectKey] = stored;
-        }
-      } catch (err) {
-        console.error(`[TRANSPORT] Convex getState failed for ${objectKey}:`, err.message);
-      }
-    }
 
     const isUpdate = obj.value &&
                      (obj.object_revision === undefined || obj.object_revision === 0) &&
@@ -202,17 +302,7 @@ async function handleTransportSubscribe(req, res, bodyBuffer) {
 
       global.nestDeviceState[serial][objectKey] = stored;
 
-      try {
-        await convex.upsertState({
-          serial: serial,
-          object_key: objectKey,
-          object_revision: newRevision,
-          object_timestamp: newTimestamp,
-          value: mergedValue
-        });
-      } catch (err) {
-        console.error(`[TRANSPORT] Convex upsert failed for ${objectKey}:`, err.message);
-      }
+      publishMqttState(serial, mergedValue);
     }
 
     return {
@@ -259,17 +349,8 @@ async function handleTransportSubscribe(req, res, bodyBuffer) {
 
     global.nestDeviceState[serial][objectKey] = updated;
 
-    try {
-      await convex.upsertState({
-        serial: serial,
-        object_key: objectKey,
-        object_revision: deviceObj.object_revision,
-        object_timestamp: deviceObj.object_timestamp,
-        value: mergedValue
-      });
-    } catch (err) {
-      console.error(`[TRANSPORT] Convex upsert failed for merged ${objectKey}:`, err.message);
-    }
+
+    publishMqttState(serial, mergedValue);
   }
 
   if (outdatedObjects.length > 0) {
@@ -330,6 +411,8 @@ async function handlePut(req, res, bodyBuffer) {
   const requestTimestamp = Date.now();
 
   if (serial) {
+    publishHADiscovery(serial); // first contact
+
     if (!global.nestDeviceState[serial]) {
       global.nestDeviceState[serial] = {};
     }
@@ -351,17 +434,7 @@ async function handlePut(req, res, bodyBuffer) {
           value: mergedValue
         };
 
-        try {
-          await convex.upsertState({
-            serial: serial,
-            object_key: deviceObjectKey,
-            object_revision: newRevision,
-            object_timestamp: requestTimestamp,
-            value: mergedValue
-          });
-        } catch (err) {
-          console.error(`[PUT] Convex upsert failed for weave_device_id:`, err.message);
-        }
+        publishMqttState(serial, mergedValue);
       }
     }
 
@@ -373,17 +446,6 @@ async function handlePut(req, res, bodyBuffer) {
         let existingState = global.nestDeviceState[serial][objectKey];
         let existingValue = existingState?.value || {};
 
-        if (!existingState) {
-          try {
-            const convexState = await convex.getState({ serial, object_key: objectKey });
-            if (convexState && convexState.value) {
-              existingState = convexState;
-              existingValue = convexState.value;
-            }
-          } catch (err) {
-            console.error(`[PUT] Convex getState failed for ${objectKey}:`, err.message);
-          }
-        }
 
         const mergedValue = { ...existingValue, ...(obj.value || {}) };
 
@@ -419,18 +481,7 @@ async function handlePut(req, res, bodyBuffer) {
             value: mergedValue
           };
 
-          const convexData = {
-            serial: serial,
-            object_key: objectKey,
-            object_revision: newRevision,
-            object_timestamp: newTimestamp,
-            value: mergedValue
-          };
-          try {
-            await convex.upsertState(convexData);
-          } catch (err) {
-            console.error(`[PUT] Convex upsert failed for ${objectKey}:`, err.message);
-          }
+          publishMqttState(serial, mergedValue);
         }
       }
     }
@@ -538,23 +589,6 @@ const server = https.createServer(tlsOptions, async (req, res) => {
         let entryKey = null;
         let expiresTimestamp = Math.floor(Date.now() / 1000) + Math.floor(ENTRY_KEY_TTL_SECONDS / 1000);
 
-        if (serial) {
-          try {
-            const convexResult = await convex.generateEntryKey({
-              serial: serial,
-              ttlSeconds: Math.floor(ENTRY_KEY_TTL_SECONDS / 1000)
-            });
-
-            if (convexResult && convexResult.code) {
-              entryKey = String(convexResult.code).toUpperCase();
-              if (Number.isFinite(Number(convexResult.expiresAt))) {
-                expiresTimestamp = Number(convexResult.expiresAt);
-              }
-            }
-          } catch (err) {
-            console.error(`[PASSPHRASE] Convex failed:`, err.message);
-          }
-        }
 
         if (!entryKey) {
           entryKey = generateEntryKey();
@@ -600,27 +634,9 @@ const server = https.createServer(tlsOptions, async (req, res) => {
 
         const isIpQuery = postalCode.toLowerCase() === 'ipv4' || postalCode.toLowerCase() === 'ipv6';
 
-        const THREE_HOURS_MS = 3 * 60 * 60 * 1000;
         let weatherData = null;
         let needsFetch = true;
 
-        if (!isIpQuery) {
-          try {
-            const cached = await convex.getWeather({ postalCode, country });
-            if (cached && cached.data) {
-              const age = Date.now() - cached.fetchedAt;
-              if (age < THREE_HOURS_MS) {
-                console.log(`[WEATHER] Using cached data (age: ${Math.round(age / 1000 / 60)} minutes)`);
-                weatherData = cached.data;
-                needsFetch = false;
-              } else {
-                console.log(`[WEATHER] Cache expired (age: ${Math.round(age / 1000 / 60)} minutes)`);
-              }
-            }
-          } catch (err) {
-            console.error(`[WEATHER] Cache check failed:`, err.message);
-          }
-        }
 
         if (needsFetch) {
           try {
@@ -653,19 +669,7 @@ const server = https.createServer(tlsOptions, async (req, res) => {
             weatherData = await fetchWeather();
             console.log(`[WEATHER] Fetched from API`);
 
-            if (!isIpQuery) {
-              try {
-                await convex.upsertWeather({
-                  postalCode,
-                  country,
-                  fetchedAt: Date.now(),
-                  data: weatherData
-                });
-                console.log(`[WEATHER] Cached in Convex`);
-              } catch (err) {
-                console.error(`[WEATHER] Cache failed:`, err.message);
-              }
-            }
+
           } catch (err) {
             console.error(`[WEATHER] Failed to fetch from API:`, err.message);
             res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -675,7 +679,6 @@ const server = https.createServer(tlsOptions, async (req, res) => {
         }
 
         const responseStr = JSON.stringify(weatherData);
-        logRequest(method, url, 200);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(responseStr);
@@ -686,28 +689,6 @@ const server = https.createServer(tlsOptions, async (req, res) => {
         if (method === 'GET' && url.includes('/device/')) {
           const serial = resolveDeviceSerial(req);
 
-          const deviceState = serial ? global.nestDeviceState[serial] : {};
-
-          if (serial && (!deviceState || Object.keys(deviceState).length === 0)) {
-            try {
-              await convex.ensureDeviceAlertDialog({ serial });
-
-              const convexResult = await convex.getAllState();
-              if (convexResult && convexResult.deviceState && convexResult.deviceState[serial]) {
-                global.nestDeviceState[serial] = convexResult.deviceState[serial];
-                console.log(`[DEVICE_LIST] Loaded ${Object.keys(convexResult.deviceState[serial]).length} objects from Convex`);
-
-                for (const [key, obj] of Object.entries(convexResult.deviceState[serial])) {
-                  if (!obj.object_key) {
-                    console.log(`[DEVICE_LIST] WARNING: Object at key ${key} missing object_key field, adding it`);
-                    obj.object_key = key;
-                  }
-                }
-              }
-            } catch (err) {
-              console.error(`[DEVICE_LIST] Failed to fetch from Convex:`, err.message);
-            }
-          }
 
           const objects = Object.values(global.nestDeviceState[serial] || {}).map(obj => ({
             object_revision: obj.object_revision,
@@ -759,7 +740,7 @@ const server = https.createServer(tlsOptions, async (req, res) => {
           const response = JSON.stringify({
             [entryCode.toUpperCase()]: { pro: 'not found' }
           });
-          logRequest(method, url, 200);
+          // logRequest(method, url, 200);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(response);
         } else {
@@ -771,20 +752,20 @@ const server = https.createServer(tlsOptions, async (req, res) => {
 
       if (url.includes('/ping')) {
         const response = JSON.stringify({ status: 'ok', timestamp: Date.now() });
-        logRequest(method, url, 200);
+        // logRequest(method, url, 200);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(response);
         return;
       }
 
       if (url.includes('/upload')) {
-        logRequest(method, url, 200);
+        // logRequest(method, url, 200);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'ok' }));
         return;
       }
 
-      logRequest(method, url, 404);
+      // logRequest(method, url, 404);
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not Found' }));
 
@@ -847,28 +828,6 @@ async function handleCommand(req, res) {
 
     global.activeUsers[deviceSerial] = Date.now();
 
-    if (!global.nestDeviceState[deviceSerial]) {
-      try {
-        const convexState = await convex.getAllState();
-        if (convexState && convexState.deviceState) {
-          for (const serial in convexState.deviceState) {
-            if (!global.nestDeviceState[serial]) {
-              global.nestDeviceState[serial] = {};
-            }
-            for (const key in convexState.deviceState[serial]) {
-              const entry = convexState.deviceState[serial][key];
-              global.nestDeviceState[serial][key] = {
-                object_revision: entry.object_revision || 0,
-                object_timestamp: entry.object_timestamp || 0,
-                value: entry.value || {}
-              };
-            }
-          }
-        }
-      } catch (err) {
-        console.error(`[API] Failed to load state from Convex:`, err);
-      }
-    }
 
     if (!global.nestDeviceState[deviceSerial]) {
       global.nestDeviceState[deviceSerial] = {};
@@ -955,21 +914,7 @@ async function handleCommand(req, res) {
     }
 
     let storedObj = global.nestDeviceState[deviceSerial][objectKey];
-    if (!storedObj) {
-      try {
-        const convexState = await convex.getState({ serial: deviceSerial, object_key: objectKey });
-        if (convexState) {
-          storedObj = {
-            object_revision: convexState.object_revision || 0,
-            object_timestamp: convexState.object_timestamp || 0,
-            value: convexState.value || {}
-          };
-          global.nestDeviceState[deviceSerial][objectKey] = storedObj;
-        }
-      } catch (err) {
-        console.error(`[API] Failed to get state from Convex:`, err);
-      }
-    }
+    
 
     if (!storedObj) {
       storedObj = {
@@ -986,17 +931,7 @@ async function handleCommand(req, res) {
     storedObj.object_revision = (storedObj.object_revision || 0) + 1;
     storedObj.object_timestamp = nowMs;
 
-    try {
-      await convex.upsertState({
-        serial: deviceSerial,
-        object_key: objectKey,
-        object_revision: storedObj.object_revision,
-        object_timestamp: storedObj.object_timestamp,
-        value: storedObj.value
-      });
-    } catch (err) {
-      console.error(`[API] Convex upsertState failed:`, err);
-    }
+    publishMqttState(deviceSerial, storedObj.value);
 
     notifyStateChange(deviceSerial, objectKey, {
       object_key: objectKey,
@@ -1057,7 +992,114 @@ async function handleDevices(req, res) {
   sendJson(res, devices);
 }
 
-// Control API server
+
+// MQTT STUFF
+async function handleMqttCommand(serial, command, value) {
+  console.log(`[MQTT] Command received: ${command} = ${value} for ${serial}`);
+
+  if (!global.nestDeviceState[serial]) {
+    console.warn(`[MQTT] Received command for unknown serial: ${serial}`);
+    global.nestDeviceState[serial] = {};
+  }
+  
+  const objectKey = `shared.${serial}`;
+  let valueUpdate = {};
+
+  switch (command) {
+    case 'mode_set':
+      valueUpdate.hvac_mode = value;
+      break;
+    
+    case 'temperature_set':
+      valueUpdate.target_temperature = parseFloat(value);
+      // Try to preserve existing mode, default to 'heat'
+      valueUpdate.target_temperature_type = global.nestDeviceState[serial][objectKey]?.value?.hvac_mode || 'heat';
+      break;
+
+    case 'target_temperature_low_set':
+      valueUpdate.target_temperature_low = parseFloat(value);
+      valueUpdate.target_temperature_type = 'heat_cool';
+      break;
+
+    case 'target_temperature_high_set':
+      valueUpdate.target_temperature_high = parseFloat(value);
+      valueUpdate.target_temperature_type = 'heat_cool';
+      break;
+
+    case 'fan_mode_set':
+      valueUpdate.fan_mode = value;
+      break;
+
+    case 'away_mode_set':
+      valueUpdate.auto_away = (value === 'on') ? 2 : 0;
+      break;
+
+    default:
+      console.warn(`[MQTT] Unknown command: ${command}`);
+      return;
+  }
+  
+
+  valueUpdate.touched_by = {
+    touched_by: 'nolongerevil',
+    touched_where: 'api',
+    touched_source: 'mqtt',
+    touched_when: Math.floor(Date.now() / 1000),
+    touched_tzo: new Date().getTimezoneOffset() * -60,
+    touched_id: 2 // Use a different ID from the API
+  };
+  
+  
+  let storedObj = global.nestDeviceState[serial][objectKey];
+  if (!storedObj) {
+    storedObj = {
+      object_revision: 0,
+      object_timestamp: 0,
+      value: {}
+    };
+    global.nestDeviceState[serial][objectKey] = storedObj;
+  }
+  
+  Object.assign(storedObj.value, valueUpdate);
+  
+  const nowMs = Date.now();
+  storedObj.object_revision = (storedObj.object_revision || 0) + 1;
+  storedObj.object_timestamp = nowMs;
+
+  // Publish to MQTT
+  publishMqttState(serial, storedObj.value);
+  
+  // Notify the physical device of the change
+  notifyStateChange(serial, objectKey, {
+    object_key: objectKey,
+    object_revision: storedObj.object_revision,
+    object_timestamp: storedObj.object_timestamp,
+    value: storedObj.value
+  });
+}
+
+
+mqttClient.on('message', (topic, message) => {
+  try {
+    const parts = topic.split('/');
+    if (parts.length < 3) return; 
+
+    const serial = parts[1];
+    const command = parts[2];
+    const value = message.toString();
+    
+    
+    if (command.endsWith('_set')) {
+        handleMqttCommand(serial, command, value);
+    }
+    
+  } catch (err) {
+    console.error('[MQTT] Error processing message:', err.message);
+  }
+});
+
+
+
 const controlServer = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
